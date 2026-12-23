@@ -236,8 +236,49 @@ async fn worker(report: &mut Report, name: &str, minor: u8, modules: &str) {
 
 #[cfg(target_os = "linux")]
 const DISPLAY_FIX: &str = "xvfb-run -a deskdive doctor";
+#[cfg(target_os = "linux")]
+const READONLY_X11_UNIX_FIX: &str = "Xvfb :91 -nolisten local -listen tcp -screen 0 1280x720x24 & DISPLAY=127.0.0.1:91 deskdive doctor --session x11";
 #[cfg(not(target_os = "linux"))]
 const DISPLAY_FIX: &str = "deskdive run --headless --text-only";
+
+#[cfg(target_os = "linux")]
+fn mount_is_read_only(mounts: &str, target: &str) -> bool {
+    // Later entries for the same mount point shadow earlier ones (e.g. remounts).
+    let mut read_only = false;
+    for line in mounts.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(_device) = fields.next() else {
+            continue;
+        };
+        let Some(mountpoint) = fields.next() else {
+            continue;
+        };
+        let Some(_fstype) = fields.next() else {
+            continue;
+        };
+        let Some(options) = fields.next() else {
+            continue;
+        };
+        if mountpoint == target {
+            read_only = options.split(',').any(|opt| opt == "ro");
+        }
+    }
+    read_only
+}
+
+#[cfg(target_os = "linux")]
+fn x11_unix_is_read_only() -> bool {
+    std::fs::read_to_string("/proc/mounts")
+        .is_ok_and(|mounts| mount_is_read_only(&mounts, "/tmp/.X11-unix"))
+}
+
+fn display_fix() -> &'static str {
+    #[cfg(target_os = "linux")]
+    if x11_unix_is_read_only() {
+        return READONLY_X11_UNIX_FIX;
+    }
+    DISPLAY_FIX
+}
 
 #[cfg(target_os = "linux")]
 fn extensions(report: &mut Report) {
@@ -267,7 +308,7 @@ fn extensions(report: &mut Report) {
             } else {
                 CheckText::translated("unavailable on this server", DoctorDetailUnavailable)
             },
-            DISPLAY_FIX,
+            display_fix(),
         );
     }
 }
@@ -498,12 +539,12 @@ async fn display(
                         "unset. Use a graphical session for desktop control.",
                         DoctorDetailMissing,
                     ),
-                    DISPLAY_FIX,
+                    display_fix(),
                 );
                 return Ok(());
             }
             Outcome::Unreachable { reason } => {
-                report.check(DoctorCheckDisplay, false, reason, DISPLAY_FIX);
+                report.check(DoctorCheckDisplay, false, reason, display_fix());
                 return Ok(());
             }
             Outcome::NeedsChoice { reason, .. } => {
@@ -553,7 +594,7 @@ async fn display(
                     "unset. Use an X11 session for desktop control.",
                     DoctorDetailMissing,
                 ),
-                DISPLAY_FIX,
+                display_fix(),
             );
             return Ok(());
         }
@@ -584,7 +625,7 @@ async fn display(
         } else {
             DoctorDetailUnavailable
         },
-        DISPLAY_FIX,
+        display_fix(),
     );
     report.check(
         DoctorCheckInputInjection,
@@ -601,7 +642,7 @@ async fn display(
         if xwayland {
             "deskdive doctor --session wayland (or sign in on Xorg)"
         } else {
-            DISPLAY_FIX
+            display_fix()
         },
     );
     let obs = desktop.observe(request.clone()).await?;
@@ -680,7 +721,12 @@ async fn display(
                         | overlay::CaptureStrategy::Reconstruct
                 ))
             ));
-    report.check(DoctorCheckCaptureExclusion, exclusion_ok, mode, DISPLAY_FIX);
+    report.check(
+        DoctorCheckCaptureExclusion,
+        exclusion_ok,
+        mode,
+        display_fix(),
+    );
     Ok(())
 }
 
@@ -868,12 +914,16 @@ pub(crate) async fn models(
     Ok(())
 }
 
-fn desktop_error_fix(message: &str) -> &'static str {
+fn desktop_error_fix_with(message: &str, fallback: &'static str) -> &'static str {
     if message.contains("GNOME XWayland") || message.contains("--session wayland") {
         "deskdive doctor --session wayland (or sign in on Xorg with --session x11)"
     } else {
-        DISPLAY_FIX
+        fallback
     }
+}
+
+fn desktop_error_fix(message: &str) -> &'static str {
+    desktop_error_fix_with(message, display_fix())
 }
 
 pub async fn run_with_options(
@@ -977,7 +1027,10 @@ pub async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{DISPLAY_FIX, Path, Url, desktop_error_fix, local, worker_python};
+    use super::{
+        DISPLAY_FIX, Path, Url, desktop_error_fix, desktop_error_fix_with, display_fix, local,
+        worker_python,
+    };
 
     #[test]
     fn worker_python_uses_windows_scripts_and_unix_bin() {
@@ -1131,6 +1184,34 @@ mod tests {
         let masked = desktop_error_fix("GNOME XWayland returned a blank desktop.");
         assert!(!masked.contains("xvfb-run"));
         assert!(masked.contains("--session wayland"));
-        assert_eq!(desktop_error_fix("display vanished"), DISPLAY_FIX);
+        assert_eq!(desktop_error_fix("display vanished"), display_fix());
+        assert_eq!(
+            desktop_error_fix_with("display vanished", DISPLAY_FIX),
+            DISPLAY_FIX
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn readonly_x11_unix_mount_suggests_tcp_xvfb_instead_of_xvfb_run() {
+        use super::{READONLY_X11_UNIX_FIX, mount_is_read_only};
+
+        let wslg_mounts = "\
+/dev/sdd / ext4 rw,relatime,errors=remount-ro 0 0
+none /tmp/.X11-unix tmpfs ro,relatime 0 0
+";
+        assert!(mount_is_read_only(wslg_mounts, "/tmp/.X11-unix"));
+        assert!(!mount_is_read_only(wslg_mounts, "/"));
+
+        let remounted_rw = "\
+none /tmp/.X11-unix tmpfs ro,relatime 0 0
+none /tmp/.X11-unix tmpfs rw,relatime 0 0
+";
+        assert!(!mount_is_read_only(remounted_rw, "/tmp/.X11-unix"));
+
+        let fix = desktop_error_fix_with("display vanished", READONLY_X11_UNIX_FIX);
+        assert!(!fix.contains("xvfb-run"));
+        assert!(fix.contains("-nolisten local -listen tcp"));
+        assert!(fix.contains("DISPLAY=127.0.0.1:91"));
     }
 }
